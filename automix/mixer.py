@@ -76,7 +76,8 @@ class Transition:
     in_beat: int    # bit w B, który gra równo z out_beat (początek frazy)
     beats: int      # długość przejścia w bitach
     mix_start: float = 0.0
-    lag_ms: float = float("nan")
+    lag_ms: float = float("nan")   # zmierzone zgranie (B względem A, z korektą)
+    nudge_ms: float = 0.0          # ręczna korekta: B (i dalsze utwory) później o tyle ms
 
 
 def _first_phrase_at_or_after(ana, beat):
@@ -152,7 +153,8 @@ def _layout(tracks, trans):
     offs[0] = -start[0]
     for tr in trans:
         A, B = tracks[tr.a].ana, tracks[tr.b].ana
-        offs[tr.b] = offs[tr.a] + float(A.t(tr.out_beat)) - float(B.t(tr.in_beat))
+        offs[tr.b] = (offs[tr.a] + float(A.t(tr.out_beat)) - float(B.t(tr.in_beat))
+                      + tr.nudge_ms / 1000.0)
         start[tr.b] = float(B.t(tr.in_beat))
         end[tr.a] = float(A.t(tr.out_beat + tr.beats))
         tr.mix_start = offs[tr.a] + float(A.t(tr.out_beat))
@@ -190,7 +192,6 @@ def render(tracks, trans, log=print):
     total = max(offs[i] + end[i] for i in range(len(tracks)))
     out = np.zeros((int(np.ceil(total * SR)) + 1, 2), np.float32)
     sos = butter(4, BASS_SPLIT_HZ, btype="low", fs=SR, output="sos")
-    placed = []
     for i, tr in enumerate(tracks):
         s0, s1 = int(round(start[i] * SR)), int(round(end[i] * SR))
         s1 = min(s1, len(tr.audio))
@@ -208,39 +209,47 @@ def render(tracks, trans, log=print):
         n = min(len(seg) - cut, len(out) - m0c)
         out[m0c:m0c + n] += (high[cut:cut + n] * gh[cut:cut + n, None]
                              + low[cut:cut + n] * gl[cut:cut + n, None])
-        placed.append((m0c, seg[cut:cut + n]))
     for tr in trans:
-        tr.lag_ms = _check_alignment(placed[tr.a], placed[tr.b], tr, tracks)
+        measure(tracks, tr)
     return _limit(out), offs, start, end
 
 
-def _check_alignment(pa, pb, tr, tracks):
-    """Niezależna kontrola: korelacja nowości obu utworów w miejscu przejścia.
+def _cut(audio, t0, t1):
+    """Wycinek [t0, t1) czasu utworu, z ciszą poza nagraniem."""
+    s0, s1 = int(round(t0 * SR)), int(round(t1 * SR))
+    out = np.zeros((s1 - s0, audio.shape[1]), np.float32)
+    a, b = max(s0, 0), min(s1, len(audio))
+    if b > a:
+        out[a - s0:b - s0] = audio[a:b]
+    return out
 
-    Zwraca przesunięcie B względem A w ms (0 = idealnie równo)."""
-    period = tracks[tr.a].ana.period
-    m0 = int(round(tr.mix_start * SR))
-    m1 = m0 + int(tr.beats * period * SR)
 
-    def cut(p):
-        start, seg = p
-        a, b = m0 - start, m1 - start
-        a, b = max(a, 0), min(b, len(seg))
-        return seg[a:b].mean(axis=1)
+def transition_segments(tracks, tr, pre_beats=0):
+    """Fragmenty A i B z przejścia, wyrównane wg siatki (bez ręcznej korekty).
 
-    xa, xb = cut(pa), cut(pb)
-    n = min(len(xa), len(xb))
-    if n < SR:
-        return float("nan")
+    Oba zaczynają się `pre_beats` bitów przed początkiem przejścia; próbka i
+    w A i w B gra w mixie w tej samej chwili (przed dodaniem nudge)."""
+    A, B = tracks[tr.a], tracks[tr.b]
+    P = A.ana.period
+    ta, tb = float(A.ana.t(tr.out_beat)), float(B.ana.t(tr.in_beat))
+    pre, length = pre_beats * P, (pre_beats + tr.beats) * P
+    sa = _cut(A.audio, ta - pre, ta - pre + length) * _loudness_gain(A.audio)
+    sb = _cut(B.audio, tb - pre, tb - pre + length) * _loudness_gain(B.audio)
+    return sa, sb
+
+
+def _envelope(x, hop=128):
+    E, low_mask = band_energies(x, hop=hop)
+    full, low = onset_envelopes(E, low_mask)
+    return full + 2 * low
+
+
+def raw_lag_ms(sa, sb, max_ms=60.0):
+    """Korelacja uderzeń: o ile ms B jest później niż A (bez korekty)."""
     hop = 128
     fps = SR / hop
-    envs = []
-    for x in (xa[:n], xb[:n]):
-        E, low_mask = band_energies(x, hop=hop)
-        full, low = onset_envelopes(E, low_mask)
-        envs.append(full + 2 * low)
-    ea, eb = envs
-    m = int(0.06 * fps)
+    ea, eb = _envelope(sa.mean(axis=1), hop), _envelope(sb.mean(axis=1), hop)
+    m = int(max_ms / 1000 * fps)
     lags = np.arange(-m, m + 1)
     c = np.array([np.dot(ea[max(0, -l):len(ea) - max(0, l)], eb[max(0, l):len(eb) - max(0, -l)])
                   for l in lags])
@@ -251,6 +260,32 @@ def _check_alignment(pa, pb, tr, tracks):
         if den < 0:
             off = 0.5 * (c[i - 1] - c[i + 1]) / den
     return float((lags[i] + off) / fps * 1000)
+
+
+def measure(tracks, tr):
+    """Zgranie bitów w przejściu z uwzględnieniem ręcznej korekty (0 = równo)."""
+    sa, sb = transition_segments(tracks, tr)
+    if len(sa) < SR:
+        tr.lag_ms = float("nan")
+    else:
+        tr.lag_ms = raw_lag_ms(sa, sb) + tr.nudge_ms
+    return tr.lag_ms
+
+
+def beat_fold(seg, period, nbeats, pre_beats=0, hop=64):
+    """Średni kształt uderzenia wokół bitu (od -pół do +pół bitu) – do podglądu."""
+    fps = SR / hop
+    env = _envelope(seg.mean(axis=1), hop)
+    half = int(period / 2 * fps)
+    rows = []
+    for n in range(pre_beats, pre_beats + nbeats):
+        c = int(round(n * period * fps + 0.5))
+        if c - half >= 0 and c + half + 1 <= len(env):
+            rows.append(env[c - half:c + half + 1])
+    if not rows:
+        return np.zeros(2 * half + 1), half / fps * 1000
+    f = np.mean(rows, axis=0)
+    return f / (f.max() + 1e-9), half / fps * 1000
 
 
 def render_clicks(tracks, offs, start, end, length):

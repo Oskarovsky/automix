@@ -19,6 +19,14 @@ brew install python@3.12 rubberband
 - `--click` dodatkowo `set-metronom.mp3`: klik na bicie, wyższy na „jedynce”, najwyższy na frazie,
 - obok mixu powstaje `set.json` z raportem (tempo, przesunięcia, zgranie przejść w ms).
 
+## Interfejs (przeglądarka)
+```
+.venv/bin/automix ui a.mp3 b.mp3 c.mp3 --bpm 130 -o ~/Music/automix/set.mp3
+```
+Otwiera http://127.0.0.1:8765 (tylko lokalnie). Każde przejście: odsłuch w pętli, suwak
+przesunięcia B w ms (słychać od razu), „Auto” = korekta wg pomiaru, przesuwanie wejścia
+B / wyjścia z A o takt lub frazę, długość przejścia, opcja „tylko basy”. Na końcu „Złóż mix”.
+
 ## Jak to działa
 1. Siatka bitów `t(n) = phi + n·P` dopasowana do stopy w całym utworze (rozrzut zwykle ~1 ms).
 2. „Jedynka” i fraza: krzywa zmian aranżacji na cechach z każdego bitu; wybór przesunięcia

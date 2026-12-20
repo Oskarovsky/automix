@@ -36,8 +36,7 @@ def cmd_analyze(args):
         print(f"  słychać od/do:  {fmt_time(a.t(a.first_beat))} – {fmt_time(a.t(a.last_beat))}")
 
 
-def cmd_mix(args):
-    log = print
+def _prepare(args, log=print):
     files = args.files
     if len(files) < 2:
         sys.exit("Podaj co najmniej 2 utwory.")
@@ -48,9 +47,20 @@ def cmd_mix(args):
                 for f in files]
         target = round(statistics.median(bpms) * 2) / 2
         log(f"  tempo setu (mediana): {target:.1f} BPM")
-
     log("Analiza i zmiana tempa:")
-    tracks = [prepare_track(f, target, tuple(args.bpm_range), log) for f in files]
+    return target, [prepare_track(f, target, tuple(args.bpm_range), log) for f in files]
+
+
+def cmd_ui(args):
+    from .ui import serve
+    target, tracks = _prepare(args)
+    serve(tracks, target, args.bars, os.path.abspath(os.path.expanduser(args.output)),
+          port=args.port, open_browser=not args.no_browser)
+
+
+def cmd_mix(args):
+    log = print
+    target, tracks = _prepare(args, log)
     trans = plan(tracks, args.bars)
     log("Składam mix…")
     mix, offs, start, end = render(tracks, trans, log)
@@ -112,6 +122,16 @@ def main(argv=None):
                    help="zapisz też wersję z metronomem do sprawdzenia bitów i fraz")
     m.add_argument("--bpm-range", type=float, nargs=2, default=[88, 176], metavar=("OD", "DO"))
     m.set_defaults(func=cmd_mix)
+
+    u = sub.add_parser("ui", help="otwórz interfejs w przeglądarce do dopracowania przejść")
+    u.add_argument("files", nargs="+")
+    u.add_argument("-o", "--output", default="~/Music/automix/set.mp3")
+    u.add_argument("--bpm", type=float)
+    u.add_argument("--bars", type=int, default=16, choices=[8, 16, 32])
+    u.add_argument("--bpm-range", type=float, nargs=2, default=[88, 176], metavar=("OD", "DO"))
+    u.add_argument("--port", type=int, default=8765)
+    u.add_argument("--no-browser", action="store_true")
+    u.set_defaults(func=cmd_ui)
 
     a = sub.add_parser("analyze", help="pokaż tempo, bity i frazy utworów")
     a.add_argument("files", nargs="+")

@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>automix – przejścia</title>
+<style>
+  :root { --bg:#101216; --card:#1a1d23; --line:#2a2f38; --text:#e8eaed; --mute:#9aa0a6;
+          --a:#4ea1ff; --b:#ff9f43; --ok:#3ecf8e; --warn:#f5c542; --bad:#ff6b6b; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.45 -apple-system,system-ui,sans-serif; }
+  header { padding:20px 24px 8px; }
+  h1 { font-size:20px; margin:0 0 4px; }
+  .sub { color:var(--mute); font-size:13px; }
+  main { padding:8px 24px 40px; max-width:1100px; }
+  .tracks { display:grid; grid-template-columns:repeat(auto-fill,minmax(240px,1fr)); gap:10px; margin:12px 0 20px; }
+  .track { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:10px 12px; font-size:13px; }
+  .track b { display:block; font-size:14px; margin-bottom:2px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .warn { color:var(--warn); }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; margin-bottom:16px; }
+  .card h2 { font-size:16px; margin:0 0 2px; }
+  .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-top:10px; }
+  .grow { flex:1; }
+  button, select, input[type=text], input[type=number] {
+    background:#252a33; color:var(--text); border:1px solid var(--line); border-radius:8px;
+    padding:6px 10px; font:inherit; font-size:13px; }
+  button { cursor:pointer; }
+  button:hover { border-color:#4a5262; }
+  button.primary { background:#2563eb; border-color:#2563eb; }
+  button.play { min-width:110px; }
+  input[type=range] { accent-color:var(--b); }
+  .nudge { width:100%; }
+  canvas { width:100%; height:150px; background:#0c0e12; border-radius:8px; display:block; }
+  .legend { font-size:12px; color:var(--mute); }
+  .legend i { display:inline-block; width:10px; height:3px; vertical-align:middle; margin:0 4px 0 10px; }
+  .big { font-size:22px; font-weight:600; font-variant-numeric:tabular-nums; }
+  .pill { border-radius:999px; padding:2px 8px; font-size:12px; font-weight:600; }
+  .pill.ok { background:#13392a; color:var(--ok); } .pill.warn { background:#3d3412; color:var(--warn); }
+  .pill.bad { background:#3d1a1a; color:var(--bad); }
+  .bar { height:10px; background:#0c0e12; border-radius:6px; position:relative; cursor:pointer; }
+  .bar .fill { position:absolute; left:0; top:0; bottom:0; background:#3b4252; border-radius:6px; }
+  .bar .mark { position:absolute; top:-3px; bottom:-3px; width:2px; background:var(--b); }
+  .bar .pre { position:absolute; top:0; bottom:0; left:0; background:#1f2430; border-radius:6px 0 0 6px; }
+  label { font-size:13px; color:var(--mute); }
+  .group { display:flex; gap:4px; align-items:center; }
+  .group > span { font-size:12px; color:var(--mute); margin-right:4px; }
+  .msg { font-size:13px; margin-top:8px; min-height:18px; }
+  .err { color:var(--bad); }
+</style>
+</head>
+<body>
+<header>
+  <h1>automix – dopracowanie przejść</h1>
+  <div class="sub" id="sub">Ładowanie…</div>
+</header>
+<main>
+  <div class="tracks" id="tracks"></div>
+  <div id="cards"></div>
+  <div class="card">
+    <h2>Złóż cały mix</h2>
+    <div class="row">
+      <input type="text" id="out" class="grow">
+      <label><input type="checkbox" id="click"> wersja z metronomem</label>
+      <button class="primary" id="render">Złóż mix</button>
+    </div>
+    <div class="msg" id="rmsg"></div>
+  </div>
+</main>
+
+<script>
+const $ = (s, el=document) => el.querySelector(s);
+let state = null;
+let ctx = null;
+const buffers = {};       // i -> {version, a, b}
+let player = null;        // {i, srcA, srcB, t0, pos0}
+
+async function api(path, body) {
+  const r = await fetch(path, body ? {method:'POST', headers:{'Content-Type':'application/json'},
+                                      body: JSON.stringify(body)} : {});
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+
+function lagClass(ms) { const a = Math.abs(ms); return a <= 2 ? 'ok' : a <= 6 ? 'warn' : 'bad'; }
+function fmt(ms) { return (ms >= 0 ? '+' : '') + ms.toFixed(1) + ' ms'; }
+
+async function load() {
+  state = await api('/api/state');
+  $('#sub').textContent = `Tempo setu ${state.bpm} BPM · ${state.tracks.length} utwory · ` +
+    `słuchaj w słuchawkach, najlepiej z opcją „tylko basy”`;
+  if (!$('#out').value) $('#out').value = state.output;
+  $('#tracks').innerHTML = state.tracks.map((t, i) => `
+    <div class="track"><b title="${t.name}">${i + 1}. ${t.name}</b>
+      ${t.bpm} BPM → ${state.bpm} (${t.change_pct > 0 ? '+' : ''}${t.change_pct}%)
+      · siatka ${t.grid_ms ?? '?'} ms
+      ${t.warnings.map(w => `<div class="warn">⚠ ${w}</div>`).join('')}
+    </div>`).join('');
+  renderCards();
+}
+
+function renderCards() {
+  const cards = $('#cards');
+  state.transitions.forEach(tr => {
+    let card = document.getElementById('t' + tr.i);
+    if (!card) {
+      card = document.createElement('div');
+      card.className = 'card';
+      card.id = 't' + tr.i;
+      card.innerHTML = cardHTML(tr);
+      cards.appendChild(card);
+      bindCard(card, tr.i);
+    }
+    updateCard(card, tr);
+  });
+}
+
+function cardHTML(tr) {
+  const A = state.tracks[tr.a].name, B = state.tracks[tr.b].name;
+  return `
+  <h2>Przejście ${tr.a + 1} → ${tr.b + 1}</h2>
+  <div class="sub"><span style="color:var(--a)">A: ${A}</span> &nbsp;→&nbsp; <span style="color:var(--b)">B: ${B}</span></div>
+  <div class="sub info"></div>
+  <div class="row">
+    <div><div class="legend">Zgranie po korekcie</div><div class="big lag"></div></div>
+    <div class="grow"></div>
+    <div class="legend">Średni kształt uderzenia wokół bitu (±60 ms)
+      <i style="background:var(--a)"></i>A <i style="background:var(--b)"></i>B (z korektą)</div>
+  </div>
+  <canvas></canvas>
+  <div class="row">
+    <span class="legend" style="min-width:150px">Przesunięcie B: <b class="nv"></b></span>
+    <input type="range" class="nudge grow" min="-60" max="60" step="0.5">
+  </div>
+  <div class="row">
+    <div class="group"><span>ms</span>
+      <button data-n="-5">−5</button><button data-n="-1">−1</button><button data-n="-0.5">−0.5</button>
+      <button data-n="0.5">+0.5</button><button data-n="1">+1</button><button data-n="5">+5</button></div>
+    <button class="auto" title="Ustaw przesunięcie według pomiaru">Auto</button>
+    <button class="zero">Zero</button>
+    <div class="grow"></div>
+    <div class="group"><span>Wejście B</span>
+      <button data-in="-32">« fraza</button><button data-in="-4">‹ takt</button>
+      <button data-in="4">takt ›</button><button data-in="32">fraza »</button></div>
+    <div class="group"><span>Wyjście z A</span>
+      <button data-out="-32">« fraza</button><button data-out="32">fraza »</button></div>
+    <div class="group"><span>Długość</span>
+      <select class="len"><option>8</option><option>16</option><option>32</option></select><span>taktów</span></div>
+  </div>
+  <div class="row">
+    <button class="play primary">▶ Odtwórz</button>
+    <div class="grow"><div class="bar"><div class="pre"></div><div class="fill"></div><div class="mark"></div></div></div>
+    <label>A <input type="range" class="va" min="0" max="1" step="0.05" value="1"></label>
+    <label>B <input type="range" class="vb" min="0" max="1" step="0.05" value="1"></label>
+    <label><input type="checkbox" class="lp"> tylko basy</label>
+  </div>
+  <div class="msg"></div>`;
+}
+
+function trOf(i) { return state.transitions[i]; }
+
+function updateCard(card, tr) {
+  $('.info', card).textContent =
+    `Takt ${tr.out_bar} utworu A = takt ${tr.in_bar} utworu B · ${tr.bars} taktów · ` +
+    `pomiar bez korekty: B ${tr.raw_lag_ms >= 0 ? 'później' : 'wcześniej'} o ${Math.abs(tr.raw_lag_ms).toFixed(1)} ms`;
+  $('.nudge', card).value = tr.nudge_ms;
+  $('.len', card).value = String(tr.bars);
+  refreshNudge(card, tr);
+}
+
+function refreshNudge(card, tr) {
+  const eff = tr.raw_lag_ms + tr.nudge_ms;
+  $('.nv', card).textContent = fmt(tr.nudge_ms);
+  $('.lag', card).innerHTML = `${fmt(eff)} <span class="pill ${lagClass(eff)}">${
+    lagClass(eff) === 'ok' ? 'równo' : lagClass(eff) === 'warn' ? 'prawie' : 'słychać'}</span>`;
+  drawFold(card, tr);
+}
+
+function drawFold(card, tr) {
+  const cv = $('canvas', card);
+  const dpr = window.devicePixelRatio || 1;
+  const W = cv.clientWidth, H = cv.clientHeight;
+  cv.width = W * dpr; cv.height = H * dpr;
+  const g = cv.getContext('2d'); g.scale(dpr, dpr);
+  const span = 60;
+  const x = ms => (ms + span) / (2 * span) * W;
+  g.strokeStyle = '#2a2f38'; g.lineWidth = 1; g.fillStyle = '#6b7280'; g.font = '11px system-ui';
+  for (let ms = -60; ms <= 60; ms += 10) {
+    g.beginPath(); g.moveTo(x(ms), 0); g.lineTo(x(ms), H); g.stroke();
+    if (ms % 20 === 0) g.fillText(ms + '', x(ms) + 2, H - 4);
+  }
+  g.strokeStyle = '#555'; g.beginPath(); g.moveTo(x(0), 0); g.lineTo(x(0), H); g.stroke();
+  const plot = (arr, shift, color) => {
+    const h = (arr.length - 1) / 2;
+    g.strokeStyle = color; g.lineWidth = 2; g.beginPath();
+    arr.forEach((v, k) => {
+      const ms = (k - h) / h * tr.half_ms + shift;
+      const px = x(ms), py = H - 14 - v * (H - 24);
+      k ? g.lineTo(px, py) : g.moveTo(px, py);
+    });
+    g.stroke();
+  };
+  plot(tr.fold_a, 0, '#4ea1ff');
+  plot(tr.fold_b, tr.nudge_ms, '#ff9f43');
+}
+
+let sendTimer = null;
+function setNudge(i, v) {
+  const tr = trOf(i), card = document.getElementById('t' + i);
+  tr.nudge_ms = Math.max(-60, Math.min(60, Math.round(v * 2) / 2));
+  $('.nudge', card).value = tr.nudge_ms;
+  refreshNudge(card, tr);
+  if (player && player.i === i) restart(i);
+  clearTimeout(sendTimer);
+  sendTimer = setTimeout(() => api('/api/transition', {i, nudge_ms: tr.nudge_ms}).catch(showErr(i)), 300);
+}
+
+function showErr(i) { return e => { $('.msg', document.getElementById('t' + i)).innerHTML =
+  `<span class="err">${e.message}</span>`; }; }
+
+async function change(i, body) {
+  const card = document.getElementById('t' + i);
+  $('.msg', card).textContent = 'Przeliczam…';
+  try {
+    const wasPlaying = player && player.i === i;
+    stop();
+    state = await api('/api/transition', {i, nudge_ms: trOf(i).nudge_ms, ...body});
+    renderCards();
+    $('.msg', card).textContent = '';
+    if (wasPlaying) play(i, 0);
+  } catch (e) { showErr(i)(e); }
+}
+
+function bindCard(card, i) {
+  $('.nudge', card).addEventListener('input', e => setNudge(i, parseFloat(e.target.value)));
+  card.querySelectorAll('[data-n]').forEach(b =>
+    b.onclick = () => setNudge(i, trOf(i).nudge_ms + parseFloat(b.dataset.n)));
+  $('.auto', card).onclick = () => setNudge(i, -trOf(i).raw_lag_ms);
+  $('.zero', card).onclick = () => setNudge(i, 0);
+  card.querySelectorAll('[data-in]').forEach(b => b.onclick = () => change(i, {in_shift: +b.dataset.in}));
+  card.querySelectorAll('[data-out]').forEach(b => b.onclick = () => change(i, {out_shift: +b.dataset.out}));
+  $('.len', card).onchange = e => change(i, {bars: +e.target.value});
+  $('.play', card).onclick = () => (player && player.i === i) ? stop() : play(i, 0);
+  $('.bar', card).onclick = e => {
+    const r = e.currentTarget.getBoundingClientRect();
+    const buf = buffers[i]; if (!buf) return;
+    play(i, (e.clientX - r.left) / r.width * buf.a.duration);
+  };
+  ['.va', '.vb', '.lp'].forEach(s => $(s, card).addEventListener('input', () => {
+    if (player && player.i === i) restart(i);
+  }));
+}
+
+async function getBuffers(i) {
+  const tr = trOf(i);
+  if (buffers[i] && buffers[i].version === tr.version) return buffers[i];
+  const dec = async w => ctx.decodeAudioData(await (await fetch(`/api/segment?i=${i}&which=${w}&v=${tr.version}`)).arrayBuffer());
+  const [a, b] = await Promise.all([dec('a'), dec('b')]);
+  buffers[i] = {version: tr.version, a, b};
+  return buffers[i];
+}
+
+async function play(i, pos) {
+  ctx = ctx || new AudioContext();
+  await ctx.resume();
+  const card = document.getElementById('t' + i);
+  $('.msg', card).textContent = buffers[i] ? '' : 'Wczytuję…';
+  const buf = await getBuffers(i);
+  $('.msg', card).textContent = '';
+  stop();
+  const tr = trOf(i);
+  const t0 = ctx.currentTime + 0.06;
+  const out = ctx.createGain(); out.gain.value = 0.8;
+  let dest = out;
+  out.connect(ctx.destination);
+  if ($('.lp', card).checked) {
+    const f = ctx.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = 150;
+    f.connect(out); dest = f;
+  }
+  const mk = (b, vol) => { const s = ctx.createBufferSource(); s.buffer = b;
+    const gn = ctx.createGain(); gn.gain.value = vol; s.connect(gn); gn.connect(dest); return s; };
+  const srcA = mk(buf.a, +$('.va', card).value), srcB = mk(buf.b, +$('.vb', card).value);
+  const d = tr.nudge_ms / 1000;
+  srcA.start(t0, pos);
+  const bpos = pos - d;
+  if (bpos >= 0) srcB.start(t0, bpos); else srcB.start(t0 - bpos, 0);
+  player = {i, srcA, srcB, t0, pos0: pos, out};
+  $('.play', card).textContent = '■ Stop';
+  const pre = tr.pre_beats * tr.period_ms / 1000, dur = buf.a.duration;
+  $('.pre', card).style.width = (pre / dur * 100) + '%';
+  tick();
+}
+
+function restart(i) {
+  if (!player || player.i !== i || !ctx) return;
+  play(i, player.pos0 + (ctx.currentTime - player.t0));
+}
+
+function stop() {
+  if (!player) return;
+  try { player.srcA.stop(); player.srcB.stop(); } catch (e) {}
+  player.out.disconnect();
+  const card = document.getElementById('t' + player.i);
+  if (card) { $('.play', card).textContent = '▶ Odtwórz'; }
+  player = null;
+}
+
+function tick() {
+  if (!player) return;
+  const buf = buffers[player.i];
+  const pos = player.pos0 + (ctx.currentTime - player.t0);
+  const card = document.getElementById('t' + player.i);
+  const frac = Math.max(0, Math.min(1, pos / buf.a.duration));
+  $('.fill', card).style.width = (frac * 100) + '%';
+  $('.mark', card).style.left = (frac * 100) + '%';
+  if (pos >= buf.a.duration - 0.02) { play(player.i, 0); return; }  // pętla
+  requestAnimationFrame(tick);
+}
+
+$('#render').onclick = async () => {
+  const btn = $('#render'); btn.disabled = true;
+  $('#rmsg').textContent = 'Składam cały mix… (to potrwa kilkanaście sekund)';
+  try {
+    const r = await api('/api/render', {output: $('#out').value, click: $('#click').checked});
+    $('#rmsg').innerHTML = `Gotowe: <b>${r.output}</b> (${Math.floor(r.length_s / 60)}:${String(Math.round(r.length_s % 60)).padStart(2, '0')})` +
+      (r.click ? `<br>Z metronomem: <b>${r.click}</b>` : '') +
+      `<br>Zgranie przejść: ${r.lags.map(fmt).join(', ')}`;
+  } catch (e) { $('#rmsg').innerHTML = `<span class="err">${e.message}</span>`; }
+  btn.disabled = false;
+};
+
+window.addEventListener('resize', () => state && state.transitions.forEach(tr =>
+  drawFold(document.getElementById('t' + tr.i), tr)));
+load().catch(e => { $('#sub').innerHTML = `<span class="err">${e.message}</span>`; });
+</script>
+</body>
+</html>

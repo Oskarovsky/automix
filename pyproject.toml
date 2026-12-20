@@ -17,3 +17,6 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
 packages = ["automix"]
+
+[tool.setuptools.package-data]
+automix = ["ui.html"]
