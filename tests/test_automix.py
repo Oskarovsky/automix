@@ -6,7 +6,7 @@ import pytest
 from automix import audio as au
 from automix.analysis import BEATS_PER_BAR, PHRASE_BEATS, analyze
 from automix.audio import SR
-from automix.mixer import plan, prepare_track, render
+from automix.mixer import default_curves, plan, prepare_track, preview_mix, render
 
 from .synth import make_track
 
@@ -58,3 +58,46 @@ def test_mix_two_tracks_stays_aligned(tmp_path):
     assert np.abs(mix).max() <= 1.0
     # B wchodzi od początku swojego intro (pierwsza fraza)
     assert tr.in_beat == tracks[1].ana.phrase
+
+
+def test_default_curves_and_manual_gain_change_mix(tmp_path):
+    f1, f2 = tmp_path / "a.wav", tmp_path / "b.wav"
+    au.save(str(f1), make_track(124.0, lead=0.2, key=1, seed=4))
+    au.save(str(f2), make_track(124.0, lead=0.2, key=3, seed=5))
+    tracks = [prepare_track(str(f), 124.0, log=lambda *_: None) for f in (f1, f2)]
+    trans = plan(tracks, bars=8)
+    tr = trans[0]
+    assert tr.curves["a"]["high"][0][1] == 1.0
+    assert tr.curves["b"]["low"][0][1] == 0.0
+    mix0, *_ = render(tracks, trans, log=lambda *_: None)
+    # wycisz B w przejściu — mix musi się zmienić
+    muted = default_curves()
+    for lane in muted["b"]:
+        muted["b"][lane] = [[0.0, 0.0], [1.0, 0.0]]
+    tr.curves = muted
+    mix1, *_ = render(tracks, trans, log=lambda *_: None)
+    assert np.mean(np.abs(mix0 - mix1)) > 1e-4
+    prev = preview_mix(tracks, tr, pre_beats=4)
+    assert prev.shape[0] > 1000
+    assert np.abs(prev).max() <= 1.0
+
+
+def test_independent_entry_and_exit_lengths(tmp_path):
+    f1, f2 = tmp_path / "a.wav", tmp_path / "b.wav"
+    au.save(str(f1), make_track(124.0, lead=0.2, key=1, seed=6))
+    au.save(str(f2), make_track(124.0, lead=0.2, key=4, seed=7))
+    tracks = [prepare_track(str(f), 124.0, log=lambda *_: None) for f in (f1, f2)]
+    tr = plan(tracks, bars=8)[0]
+    tr.out_beats = 8
+    tr.in_beats = 32
+    tr.beats = 32
+    mix, offs, start, end = render(tracks, [tr], log=lambda *_: None)
+    assert abs(end[0] - tracks[0].ana.t(tr.out_beat + 8)) < 1e-3
+    assert abs(start[1] - tracks[1].ana.t(tr.in_beat)) < 1e-3
+    prev = preview_mix(tracks, tr, pre_beats=4)
+    period = tracks[0].ana.period
+    # po krótkim wyjściu A milczy, a dłuższe wejście B jeszcze trwa
+    after_a = int(round((4 + 10) * period * SR))
+    assert after_a < len(prev)
+    assert np.mean(np.abs(prev[after_a:after_a + int(period * SR)])) > 1e-4
+    assert np.abs(mix).max() <= 1.0

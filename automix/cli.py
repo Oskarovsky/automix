@@ -92,11 +92,12 @@ def cmd_mix(args):
         bar_b = (tr.in_beat - B.ana.phrase) // BEATS_PER_BAR
         ok = "OK" if abs(tr.lag_ms) <= 5 else ("SPRAWDŹ" if not np.isnan(tr.lag_ms) else "?")
         log(f"Przejście {tr.a + 1}→{tr.b + 1}: start {fmt_time(tr.mix_start)}, "
-            f"{tr.beats // BEATS_PER_BAR} taktów, takt {bar_a + 1} utworu {tr.a + 1} "
+            f"wyjście {tr.out_beats} bit., wejście {tr.in_beats} bit., takt {bar_a + 1} utworu {tr.a + 1} "
             f"= takt {bar_b + 1} utworu {tr.b + 1}, zgranie bitów {tr.lag_ms:+.1f} ms [{ok}]")
         report["transitions"].append({
             "from": tr.a + 1, "to": tr.b + 1, "mix_start": round(tr.mix_start, 3),
-            "bars": tr.beats // BEATS_PER_BAR, "beat_offset_ms": round(tr.lag_ms, 2),
+            "bars": tr.beats / BEATS_PER_BAR, "out_beats": int(tr.out_beats),
+            "in_beats": int(tr.in_beats), "beat_offset_ms": round(tr.lag_ms, 2),
         })
 
     base, ext = os.path.splitext(args.output)
